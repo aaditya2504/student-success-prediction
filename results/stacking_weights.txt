@@ -1,0 +1,9 @@
+Meta-learner (logistic regression) coefficients on base-model probabilities:
+{'GB': np.float64(0.528), 'RF': np.float64(2.161), 'MLP': np.float64(1.986)}
+intercept: -1.930
+
+Correlation of out-of-fold base-model probabilities:
+        GB     RF    MLP
+GB   1.000  0.892  0.799
+RF   0.892  1.000  0.782
+MLP  0.799  0.782  1.000

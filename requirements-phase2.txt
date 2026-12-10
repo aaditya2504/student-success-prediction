@@ -1,0 +1,4 @@
+# Phase 2 extras (on top of requirements.txt)
+scipy>=1.10
+matplotlib>=3.7
+tabulate>=0.9
