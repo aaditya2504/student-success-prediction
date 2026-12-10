@@ -2,6 +2,8 @@
 
 Flagging students at risk of failing a course (final grade below 10/20) from demographic, family, and study-habit data, so support can reach them before the final exam. Built for CS5100 Foundations of AI at Northeastern University.
 
+**Authors:** Aaditya Kumar Singh and Keerthana Lokesh
+
 The core models are written from scratch in NumPy: a CART decision tree, a random forest, and a multilayer perceptron with hand-derived backpropagation. These are then extended with feature selection and a stacked ensemble.
 
 ## Results (full dataset, 395 students, 25-fold repeated stratified CV)
