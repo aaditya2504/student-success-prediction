@@ -81,6 +81,36 @@ class MLPClassifier:
                 delta = delta * (acts[i] > 0)
         return grads
 
+    def _new_state(self, params, rng):
+        return {"params": params, "rng": rng, "t": 0,
+                "m": [(np.zeros_like(W), np.zeros_like(b)) for W, b in params],
+                "v": [(np.zeros_like(W), np.zeros_like(b)) for W, b in params]}
+
+    def _adam_step(self, state, grads, beta1=0.9, beta2=0.999, eps=1e-8):
+        state["t"] += 1
+        c1, c2 = 1 - beta1**state["t"], 1 - beta2**state["t"]
+        m, v = state["m"], state["v"]
+        updated = []
+        for k, ((W, b), (gW, gb)) in enumerate(zip(state["params"], grads)):
+            mW = beta1 * m[k][0] + (1 - beta1) * gW
+            mb = beta1 * m[k][1] + (1 - beta1) * gb
+            vW = beta2 * v[k][0] + (1 - beta2) * gW**2
+            vb = beta2 * v[k][1] + (1 - beta2) * gb**2
+            m[k], v[k] = (mW, mb), (vW, vb)
+            W = W - self.lr * (mW / c1) / (np.sqrt(vW / c2) + eps)
+            b = b - self.lr * (mb / c1) / (np.sqrt(vb / c2) + eps)
+            updated.append((W, b))
+        state["params"] = updated
+
+    def _run_epoch(self, state, X, y, w_pos):
+        rng = state["rng"]
+        order = rng.permutation(len(y))
+        for start in range(0, len(order), self.batch_size):
+            batch = order[start: start + self.batch_size]
+            p, acts, masks = self._forward(state["params"], X[batch], rng)
+            grads = self._backward(state["params"], acts, masks, p, y[batch], w_pos)
+            self._adam_step(state, grads)
+
     def _train_one(self, X, y, seed):
         rng = np.random.default_rng(seed)
 
@@ -97,36 +127,14 @@ class MLPClassifier:
         if self.class_weight == "balanced" and yt.sum() > 0:
             w_pos = (len(yt) - yt.sum()) / yt.sum()
 
-        params = self._init([X.shape[1], *self.hidden, 1], rng)
-        m = [(np.zeros_like(W), np.zeros_like(b)) for W, b in params]
-        v = [(np.zeros_like(W), np.zeros_like(b)) for W, b in params]
-        beta1, beta2, eps, t = 0.9, 0.999, 1e-8, 0
-
-        best_loss, best_params, wait = np.inf, params, 0
+        state = self._new_state(self._init([X.shape[1], *self.hidden, 1], rng), rng)
+        best_loss, best_params, wait = np.inf, state["params"], 0
         for epoch in range(self.max_epochs):
-            order = rng.permutation(len(yt))
-            for start in range(0, len(order), self.batch_size):
-                batch = order[start: start + self.batch_size]
-                p, acts, masks = self._forward(params, Xt[batch], rng)
-                grads = self._backward(params, acts, masks, p, yt[batch], w_pos)
-                t += 1
-                c1, c2 = 1 - beta1**t, 1 - beta2**t
-                updated = []
-                for k, ((W, b), (gW, gb)) in enumerate(zip(params, grads)):
-                    mW = beta1 * m[k][0] + (1 - beta1) * gW
-                    mb = beta1 * m[k][1] + (1 - beta1) * gb
-                    vW = beta2 * v[k][0] + (1 - beta2) * gW**2
-                    vb = beta2 * v[k][1] + (1 - beta2) * gb**2
-                    m[k], v[k] = (mW, mb), (vW, vb)
-                    W = W - self.lr * (mW / c1) / (np.sqrt(vW / c2) + eps)
-                    b = b - self.lr * (mb / c1) / (np.sqrt(vb / c2) + eps)
-                    updated.append((W, b))
-                params = updated
-
-            val_loss = self._loss(params, Xv, yv, w_pos)
+            self._run_epoch(state, Xt, yt, w_pos)
+            val_loss = self._loss(state["params"], Xv, yv, w_pos)
             if val_loss < best_loss - 1e-5:
                 best_loss, wait = val_loss, 0
-                best_params = [(W.copy(), b.copy()) for W, b in params]
+                best_params = [(W.copy(), b.copy()) for W, b in state["params"]]
             else:
                 wait += 1
                 if wait >= self.patience:
@@ -138,10 +146,84 @@ class MLPClassifier:
         y = np.asarray(y, dtype=float)
         rng = np.random.default_rng(self.random_state)
         self.networks_, self.epochs_ = [], []
+        self.fit_n_, self.fit_pos_ = len(y), float(y.sum())
         for seed in rng.integers(0, 2**31 - 1, self.n_ensemble):
             params, epochs = self._train_one(X, y, int(seed))
             self.networks_.append(params)
             self.epochs_.append(epochs)
+        return self
+
+    def partial_fit(self, X, y, epochs=10, replay=0):
+        """
+        Update the networks with a new batch of students instead of retraining.
+
+        Weights and Adam state carry over between calls, and the class weight
+        uses running counts of everything seen so far. With replay > 0, up to
+        that many earlier students are kept in a reservoir sample and mixed into
+        each update, which limits forgetting of older batches.
+        """
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        if not hasattr(self, "states_"):
+            # start from the weights of an earlier fit() if there is one, else from scratch
+            rng = np.random.default_rng(self.random_state + 7)
+            seeds = rng.integers(0, 2**31 - 1, self.n_ensemble)
+            warm = getattr(self, "networks_", None)
+            self.states_ = []
+            for i, seed in enumerate(seeds):
+                net_rng = np.random.default_rng(int(seed))
+                if warm is not None:
+                    params = [(W.copy(), b.copy()) for W, b in warm[i]]
+                else:
+                    params = self._init([X.shape[1], *self.hidden, 1], net_rng)
+                self.states_.append(self._new_state(params, net_rng))
+            self.n_seen_, self.n_pos_ = 0, 0.0
+            if warm is not None:
+                self.n_seen_, self.n_pos_ = self.fit_n_, self.fit_pos_
+
+        self.n_seen_ += len(y)
+        self.n_pos_ += y.sum()
+        w_pos = 1.0
+        if self.class_weight == "balanced" and self.n_pos_ > 0:
+            w_pos = (self.n_seen_ - self.n_pos_) / self.n_pos_
+
+        buf_X, buf_y = self._buffer()
+        X_train = np.vstack([X, buf_X]) if len(buf_y) else X
+        y_train = np.concatenate([y, buf_y])
+        for state in self.states_:
+            for _ in range(epochs):
+                self._run_epoch(state, X_train, y_train, w_pos)
+        self.networks_ = [state["params"] for state in self.states_]
+
+        if replay > 0:
+            self.remember(X, y, replay)
+        return self
+
+    def _buffer(self):
+        if not hasattr(self, "_buffer_y"):
+            return np.zeros((0, 0)), np.zeros(0)
+        return self._buffer_X, self._buffer_y
+
+    def remember(self, X, y, capacity):
+        """Add students to the replay buffer, keeping a uniform reservoir sample of size capacity."""
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        if not hasattr(self, "_buffer_y"):
+            self._buffer_X, self._buffer_y = X[:0], y[:0]
+            self._buffer_rng = np.random.default_rng(self.random_state + 1)
+            self._offered = 0
+        bx, by = list(self._buffer_X), list(self._buffer_y)
+        for xi, yi in zip(X, y):
+            self._offered += 1
+            if len(by) < capacity:
+                bx.append(xi)
+                by.append(yi)
+            else:
+                j = self._buffer_rng.integers(0, self._offered)
+                if j < capacity:
+                    bx[j], by[j] = xi, yi
+        self._buffer_X = np.array(bx).reshape(-1, X.shape[1])
+        self._buffer_y = np.array(by, dtype=float)
         return self
 
     def predict_proba(self, X):
@@ -331,3 +413,63 @@ def paired_test(results, a, b, metric="f1"):
     p = wilcoxon(B, A).pvalue if np.any(d != 0) else 1.0
     return dict(baseline=a, model=b, metric=metric, mean_diff=float(d.mean()),
                 wins=int((d > 0).sum()), losses=int((d < 0).sum()), folds=len(d), p_value=float(p))
+
+
+def stream_evaluate(X, y, seed, base=60, batch=32, test_frac=0.2, epochs=20, replay=128, mlp_params=None):
+    """
+    Simulate students arriving over time.
+
+    A stratified test set is held out. The remaining students arrive in a
+    random order: `base` of them first, then batches of `batch`. After each
+    arrival, every strategy is scored on the same test set:
+
+      static   trained on the base students only, never updated
+      online   the static model, then partial_fit on each new batch
+      replay   as online, but each update also revisits a reservoir of past students
+      retrain  refit from scratch on everyone seen so far (the costly upper bound)
+
+    cost counts sample-gradient evaluations (epochs x training rows x networks).
+    """
+    from sklearn.metrics import f1_score, roc_auc_score
+    from sklearn.model_selection import train_test_split
+
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y).astype(int)
+    mlp_params = mlp_params or {}
+    idx_stream, idx_test = train_test_split(np.arange(len(y)), test_size=test_frac,
+                                            random_state=seed, stratify=y)
+    idx_stream = np.random.default_rng(seed).permutation(idx_stream)
+    Xs, ys, Xte, yte = X[idx_stream], y[idx_stream], X[idx_test], y[idx_test]
+
+    make = lambda: MLPClassifier(random_state=seed, **mlp_params)
+    static = make().fit(Xs[:base], ys[:base])
+    base_cost = sum(static.epochs_) * base
+    online = make().fit(Xs[:base], ys[:base])
+    with_replay = make().fit(Xs[:base], ys[:base]).remember(Xs[:base], ys[:base], replay)
+
+    cost = {"static": base_cost, "online": base_cost, "replay": base_cost, "retrain": base_cost}
+    rows = []
+
+    def score(step, seen, models):
+        for name, m in models.items():
+            p = m.predict_proba(Xte)[:, 1]
+            rows.append(dict(seed=seed, step=step, seen=seen, strategy=name,
+                             auc=roc_auc_score(yte, p), f1=f1_score(yte, (p >= 0.5).astype(int), zero_division=0),
+                             cost=cost[name]))
+
+    score(0, base, {"static": static, "online": online, "replay": with_replay, "retrain": static})
+    for step, start in enumerate(range(base, len(ys), batch), 1):
+        Xb, yb = Xs[start: start + batch], ys[start: start + batch]
+        seen = start + len(yb)
+
+        buffer_rows = len(with_replay._buffer()[1])
+        online.partial_fit(Xb, yb, epochs=epochs)
+        with_replay.partial_fit(Xb, yb, epochs=epochs, replay=replay)
+        retrain = make().fit(Xs[:seen], ys[:seen])
+
+        n_nets = online.n_ensemble
+        cost["online"] += epochs * len(yb) * n_nets
+        cost["replay"] += epochs * (len(yb) + buffer_rows) * n_nets
+        cost["retrain"] += sum(retrain.epochs_) * seen
+        score(step, seen, {"static": static, "online": online, "replay": with_replay, "retrain": retrain})
+    return pd.DataFrame(rows)

@@ -100,3 +100,50 @@ def test_stacking_uses_out_of_fold_predictions(data):
     assert not np.allclose(st.oof_[:, 0], in_sample)
     p = st.predict_proba(X[:10])
     assert p.shape == (10, 2) and np.allclose(p.sum(axis=1), 1)
+
+
+def test_partial_fit_learns_from_scratch():
+    rng = np.random.default_rng(4)
+    X = rng.random((300, 4))
+    y = (X[:, 0] > 0.5).astype(int)
+    m = MLPClassifier(hidden=(8,), l2=1e-4, dropout=0.0, n_ensemble=1, random_state=0)
+    for start in range(0, 300, 30):
+        m.partial_fit(X[start:start + 30], y[start:start + 30], epochs=100)
+    assert (m.predict(X) == y).mean() > 0.9
+    assert m.n_seen_ == 300
+
+
+def test_partial_fit_warm_starts_from_fit(data):
+    X, y = data
+    m = MLPClassifier(n_ensemble=2, max_epochs=20, random_state=1).fit(X[:100], y[:100])
+    before = m.predict_proba(X[200:])
+    m.partial_fit(X[100:100], y[100:100], epochs=0)
+    assert np.array_equal(before, m.predict_proba(X[200:])), "zero-epoch update must keep the fitted weights"
+    assert m.n_seen_ == 100
+    m.partial_fit(X[100:150], y[100:150], epochs=5)
+    assert not np.array_equal(before, m.predict_proba(X[200:]))
+    assert m.n_seen_ == 150
+
+
+def test_replay_buffer_is_bounded_reservoir():
+    m = MLPClassifier(n_ensemble=1, random_state=0)
+    X = np.arange(1000, dtype=float).reshape(-1, 1)
+    m.remember(X, np.zeros(1000), capacity=50)
+    buf_X, buf_y = m._buffer()
+    assert len(buf_y) == 50 and len(np.unique(buf_X)) == 50
+    # a uniform sample of 0..999 should not be stuck at the first 50 rows
+    assert buf_X.max() > 500
+
+
+def test_stream_evaluate_shapes(data):
+    from student_project.phase2 import stream_evaluate
+    X, y = data
+    r = stream_evaluate(X, y, seed=0, base=60, batch=128, epochs=2, replay=32,
+                        mlp_params=dict(n_ensemble=1, max_epochs=10))
+    assert set(r.strategy) == {"static", "online", "replay", "retrain"}
+    steps = r.step.max()
+    assert steps == 2 and len(r) == 4 * (steps + 1)
+    static = r[r.strategy == "static"]
+    assert static.auc.nunique() == 1, "the static model must never change"
+    final = r[r.step == steps].set_index("strategy").cost
+    assert final["online"] < final["replay"] < final["retrain"]
