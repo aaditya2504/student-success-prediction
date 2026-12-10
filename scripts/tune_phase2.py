@@ -1,15 +1,9 @@
 """
-Hyperparameter selection for Phase 2, on TUNING folds (seed 7) that are
-separate from the reported folds (seed 42 in run_phase2.py).
+Hyperparameter search on tuning folds (seed 7), kept separate from the
+reported folds in run_phase2.py.
 
-Usage: python scripts/tune_phase2.py
-Prints mean F1 / ROC-AUC for:
-  1. MLP grid: hidden layers x L2 x dropout
-  2. Feature selection: method (mutual information vs scratch-RF importance) x k
-     for GB, RF and MLP
-  3. Stacking variants (selection per base model vs once, shared)
-Chosen: MLP hidden=(32,16), l2=0.03, dropout=0.3; selector = forest, k=16;
-stacking with one shared selector.
+Settled on: MLP hidden=(32, 16), l2=0.03, dropout=0.3; forest-importance
+selection with k=16; one selector shared by all stacked models.
 """
 import itertools
 import sys

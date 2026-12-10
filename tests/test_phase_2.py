@@ -1,8 +1,3 @@
-"""
-Correctness tests for the Phase 2 extensions.
-
-Run: pytest tests/test_phase_2.py -q
-"""
 import numpy as np
 import pytest
 
@@ -23,9 +18,7 @@ def test_full_dataset_used(data):
     assert not {"G1", "G2", "G3", "at_risk"} & set(load_full()[0].columns), "grade/label leakage"
 
 
-# ---------------- MLP ----------------
 def test_mlp_backprop_matches_numerical_gradient():
-    """Analytic gradients from _backward must match central finite differences."""
     rng = np.random.default_rng(0)
     X = rng.random((12, 5))
     y = rng.integers(0, 2, 12).astype(float)
@@ -72,7 +65,6 @@ def test_mlp_is_deterministic(data):
     assert np.array_equal(a, b)
 
 
-# ---------------- Feature selection ----------------
 def test_forest_importance_finds_informative_feature():
     rng = np.random.default_rng(2)
     X = rng.random((300, 6))
@@ -90,7 +82,6 @@ def test_selector_keeps_k_columns(data, method):
 
 
 def test_selection_is_fit_on_training_fold_only(data):
-    """Selected must choose features from the data it is fit on, not the test rows."""
     X, y = data
     m = Selected(FeatureSelector(16, "forest", 0), RFModel(0, n_estimators=10))
     m.fit(X[:200], y[:200])
@@ -98,15 +89,13 @@ def test_selection_is_fit_on_training_fold_only(data):
     assert np.array_equal(m.selector.support_, ref)
 
 
-# ---------------- Stacking ----------------
 def test_stacking_uses_out_of_fold_predictions(data):
     X, y = data
     st = StackingClassifier({"RF": lambda s: RFModel(s, n_estimators=10),
                              "MLP": lambda s: MLPClassifier(n_ensemble=1, max_epochs=30, random_state=s)},
                             cv=5, random_state=0).fit(X, y)
     assert st.oof_.shape == (395, 2)
-    # In-sample RF probabilities are far more confident than out-of-fold ones;
-    # the meta-learner must be trained on the latter.
+    # out-of-fold probabilities should differ from the refit model's in-sample ones
     in_sample = st.bases_["RF"].predict_proba(X)[:, 1]
     assert not np.allclose(st.oof_[:, 0], in_sample)
     p = st.predict_proba(X[:10])

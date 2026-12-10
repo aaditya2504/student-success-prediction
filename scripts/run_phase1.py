@@ -1,8 +1,8 @@
-"""Phase 1 evaluation: Gradient Boosting vs from-scratch Random Forest.
+"""
+Compare gradient boosting and the scratch random forest over 10 stratified 70/30 splits.
 
-Usage:  python scripts/run_phase1.py [--full]
-Reports F1 and ROC-AUC on a stratified 70/30 validation split (seed 42),
-plus mean and std over 10 random splits for a more reliable comparison.
+    python scripts/run_phase1.py          # mini dataset
+    python scripts/run_phase1.py --full   # full dataset
 """
 import sys
 from pathlib import Path

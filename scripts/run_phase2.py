@@ -1,25 +1,12 @@
 """
-Phase 2 experiments on the FULL dataset (395 students).
+Phase 2 experiments on the full dataset: 5-fold CV repeated 5 times (seed 42).
 
-Usage:  python scripts/run_phase2.py            # full run, 5 folds x 5 repeats
-        python scripts/run_phase2.py --quick    # 5 folds x 1 repeat, for a smoke test
+    python scripts/run_phase2.py           # full run, about 8 minutes
+    python scripts/run_phase2.py --quick   # one repeat, for a smoke test
 
-Protocol
---------
-* Repeated stratified 5-fold CV (5 repeats = 25 folds, seed 42). Every model
-  sees the same folds, so comparisons are paired.
-* Hyperparameters (MLP size/L2/dropout, selector method and k) were chosen
-  beforehand on different folds (seed 7, see scripts/tune_phase2.py), so the
-  reported folds were never used for tuning.
-* All learned steps (feature selection, base models, meta-learner) are fit on
-  the training fold only.
-
-Outputs (results/):
-  phase2_folds.csv        per-fold metrics for every model
-  phase2_summary.md       mean ± std table and paired significance tests
-  phase2_metrics.png      F1 and ROC-AUC by model
-  feature_importance.png  scratch-RF importance on the full data, top 16 marked
-  stacking_weights.txt    meta-learner coefficients on the full data
+Hyperparameters were picked on separate folds (seed 7) in tune_phase2.py, so
+the folds reported here were never used for tuning. Tables and figures are
+written to results/.
 """
 import sys
 import time
@@ -40,9 +27,7 @@ OUT.mkdir(exist_ok=True)
 
 
 class Dummy:
-    """Always predicts the training majority class (Phase 1 baseline)."""
-    def __init__(self, s=None):
-        pass
+    """Predicts the training base rate for every row."""
 
     def fit(self, X, y):
         self.p_ = float(np.mean(y))
@@ -59,17 +44,14 @@ mlp = lambda s: MLPClassifier(random_state=s)
 fs = lambda make: (lambda s: Selected(FeatureSelector(K, METHOD, s), make(s)))
 
 MODELS = {
-    # Phase 1 baselines
     "Majority baseline": lambda s: Dummy(),
     "GB (Phase 1)": gb,
     "RF scratch (Phase 1)": rf,
-    # Extension 1: feature selection
     "GB + FS": fs(gb),
     "RF + FS": fs(rf),
-    # Extension 2: neural network
     "MLP": mlp,
     "MLP + FS": fs(mlp),
-    # Extension 3: stacking (ablation without the MLP, then full)
+    # the GB+RF stack shows what the MLP adds
     "Stack GB+RF + FS": fs(lambda s: StackingClassifier({"GB": gb, "RF": rf}, random_state=s)),
     "Stack GB+RF+MLP + FS": fs(lambda s: StackingClassifier({"GB": gb, "RF": rf, "MLP": mlp}, random_state=s)),
 }
@@ -105,13 +87,11 @@ def main():
     print(summary.to_string(), "\n")
     print(tests.round(4).to_string(index=False))
 
-    # --- feature importance on full data, for interpretation ----------------
     rf_full = RandomForest(n_estimators=300, max_depth=6, random_state=42, max_features="sqrt").fit(X, y)
     imp = forest_importance(rf_full, X.shape[1])
     order = np.argsort(imp)[::-1]
     top = [names[i] for i in order[:K]]
 
-    # --- stacking weights on full data --------------------------------------
     sel = FeatureSelector(K, METHOD, 42).fit(X, y)
     stack = StackingClassifier({"GB": gb, "RF": rf, "MLP": mlp}, random_state=42).fit(sel.transform(X), y)
     coefs = dict(zip(stack.names_, stack.meta_.coef_[0].round(3)))
@@ -123,7 +103,6 @@ def main():
     print("\nStacking weights:", coefs)
     print("Selected features (full data):", [names[i] for i in sel.support_])
 
-    # --- markdown summary -----------------------------------------------------
     md = ["# Phase 2 results (full dataset, 5x5 repeated stratified CV, seed 42)\n",
           f"{X.shape[0]} students, {X.shape[1]} features after preprocessing, at-risk rate {y.mean():.3f}. "
           f"Threshold 0.5 for F1/recall/precision. FS = top {K} features by scratch-RF importance, "
