@@ -316,7 +316,7 @@ class StackingClassifier:
             for j, name in enumerate(names):
                 m = self.base_factories[name](self.random_state).fit(X[tr], y[tr])
                 Z[va, j] = m.predict_proba(X[va])[:, 1]
-        self.meta_ = LogisticRegression(C=self.C, class_weight="balanced").fit(Z, y)
+        self.meta_ = LogisticRegression(class_weight="balanced", **({} if self.C == 1.0 else {"C": self.C})).fit(Z, y)
         self.bases_ = {n: self.base_factories[n](self.random_state).fit(X, y) for n in names}
         self.names_ = names
         self.oof_ = Z
