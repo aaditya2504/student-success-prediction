@@ -32,22 +32,23 @@ Key findings, from paired Wilcoxon tests over the same 25 folds (`results/phase2
 
 ## Online learning: updating the model as students arrive
 
-In practice student data arrives over time, term by term, not all at once. To simulate this, each of 20 random runs holds out 20% of students as a fixed test set. The remaining students arrive in a random order: 60 first, then batches of 32. Four strategies are compared after each batch:
+In practice student data arrives over time, term by term, not all at once. To simulate this, each of 20 random runs holds out 20% of students as a fixed test set. The remaining students arrive in a random order: 60 first, then batches of 32. The model is the same MLP architecture used in the stack, and it uses the same inputs: the 16 features picked by the Phase 1 scratch random forest. Here the selector is fit on the first 60 students only, so nothing later leaks into it. Four strategies are compared after each batch:
 
 | Strategy | Final test AUC | Final F1 | Training compute (vs full retrain) |
 |---|---|---|---|
-| Static: trained once on the first 60 | 0.568 ± 0.068 | 0.374 | 4.6% |
-| Online: update the MLP on each new batch | 0.619 ± 0.065 | 0.465 | 6.4% |
-| **Online + replay buffer of 128 past students** | **0.651** ± 0.053 | **0.478** | **12.9%** |
-| Full retrain on everything seen so far | 0.653 ± 0.041 | 0.478 | 100% |
+| Static: trained once on the first 60 | 0.595 ± 0.056 | 0.425 | 4.2% |
+| Online: update the MLP on each new batch | 0.643 ± 0.056 | 0.473 | 5.5% |
+| **Online + replay buffer of 128 past students** | **0.660** ± 0.055 | **0.482** | **10.0%** |
+| Full retrain on everything seen so far | 0.662 ± 0.055 | 0.492 | 100% |
 
 ![Online learning curve](results/online_learning_curve.png)
 
-- **Online updates beat the static model:** +0.051 AUC and +0.090 F1, winning 17 of 20 runs (p < 0.001).
-- **Replay fixes forgetting:** updating only on the newest batch levels off and then dips, as older students fade from the model. Mixing in a reservoir sample of past students adds +0.032 AUC over plain online updates (16/20 runs, p = 0.03).
-- **Replay matches full retraining at about one eighth of the compute:** the difference is -0.002 AUC (p = 0.87, not significant).
+- **Online updates beat the static model:** +0.049 AUC, winning 18 of 20 runs (p < 0.0001).
+- **Replay adds more:** +0.017 AUC over plain online updates (p = 0.045) by mixing in a reservoir sample of past students.
+- **By the end, replay matches full retraining at a tenth of the compute:** the difference is -0.002 AUC (p = 0.62, not significant). Mid-stream, retraining is ahead (mean AUC over the stream 0.662 vs 0.636), because it can re-pick features as data grows while the online models keep the 16 chosen from the first 60 students.
+- **Feature selection helps here too:** compared with an identical run on all 43 features, the RF-selected 16 give the static model +0.027 AUC (p = 0.03) and +0.051 F1 (p = 0.002). With all 43 features, plain online updates also show forgetting: test AUC peaks and then dips, and replay removes the dip.
 
-Settings (20 epochs per batch, buffer of 128) were picked on separate tuning seeds 100 to 109 (`scripts/tune_online.py`). Full tables are in `results/online_summary.md`.
+Settings (20 epochs per batch, buffer of 128) were picked on separate tuning seeds 100 to 109 for both feature sets (`scripts/tune_online.py`). Full tables, including the all-feature run, are in `results/online_summary.md`.
 
 ## What's implemented
 
@@ -60,13 +61,13 @@ Settings (20 epochs per batch, buffer of 128) were picked on separate tuning see
 | MLP neural network, from scratch | `student_project/phase2.py` | Backprop, Adam, inverted dropout, L2, He init, class-weighted BCE, early stopping, 5-network ensemble |
 | Feature selection | same | Mean decrease in impurity from the scratch forest (beat mutual information in tuning); fit on training folds only |
 | Stacking | same | Out-of-fold base-model probabilities feeding a logistic-regression meta-learner |
-| Online learning | same | `partial_fit` keeps weights and Adam state between batches, running class weights, reservoir-sampled replay buffer, warm start from a fitted model |
+| Online learning | same | `partial_fit` keeps weights and Adam state between batches, running class weights, reservoir-sampled replay buffer, warm start from a fitted model; streaming harness with selection fit on base students only |
 | Evaluation | same | Repeated stratified K-fold, paired Wilcoxon signed-rank tests |
 
 ### Experimental rigor
 - **No tuning on reported folds.** Hyperparameters were chosen on separate CV folds (seed 7, `scripts/tune_phase2.py`) and separate streaming runs (seeds 100 to 109, `scripts/tune_online.py`). Reported results use seed 42 and seeds 0 to 19.
 - **No leakage.** Every learned step (scaling, feature selection, base models, meta-learner) is fit on the training fold only.
-- **Verified correctness.** There are 32 tests, including a finite-difference gradient check of the MLP's backpropagation. Another test confirms the vectorised tree split matches brute-force search.
+- **Verified correctness.** There are 34 tests, including a finite-difference gradient check of the MLP's backpropagation. Another test confirms the vectorised tree split matches brute-force search.
 
 ## Run it
 
@@ -79,7 +80,7 @@ python scripts/run_phase2.py
 python scripts/run_online.py
 ```
 
-`pytest` runs 32 tests. `run_phase1.py` compares GB with the scratch forest. `run_phase2.py` regenerates the cross-validation results and figures (about 8 minutes), and `run_online.py` the online-learning results (about 4 minutes). `tune_phase2.py` and `tune_online.py` rerun the hyperparameter searches.
+`pytest` runs 34 tests. `run_phase1.py` compares GB with the scratch forest. `run_phase2.py` regenerates the cross-validation results and figures (about 8 minutes), and `run_online.py` the online-learning results (about 10 minutes). `tune_phase2.py` and `tune_online.py` rerun the hyperparameter searches.
 
 ## Data
 UCI Student Performance dataset (Cortez & Silva, 2008): 395 students in a Portuguese secondary-school math course, 30 attributes. `at_risk = 1 if G3 < 10` (32.9% of students). Grade columns G1, G2, G3 are excluded from the features.

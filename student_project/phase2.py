@@ -122,6 +122,7 @@ class MLPClassifier:
         val_mask = np.zeros(len(y), bool)
         val_mask[val_idx] = True
         Xt, yt, Xv, yv = X[~val_mask], y[~val_mask], X[val_mask], y[val_mask]
+        self.train_rows_ = len(yt)
 
         w_pos = 1.0
         if self.class_weight == "balanced" and yt.sum() > 0:
@@ -415,7 +416,8 @@ def paired_test(results, a, b, metric="f1"):
                 wins=int((d > 0).sum()), losses=int((d < 0).sum()), folds=len(d), p_value=float(p))
 
 
-def stream_evaluate(X, y, seed, base=60, batch=32, test_frac=0.2, epochs=20, replay=128, mlp_params=None):
+def stream_evaluate(X, y, seed, base=60, batch=32, test_frac=0.2, epochs=20, replay=128,
+                    select_k=None, include_retrain=True, mlp_params=None):
     """
     Simulate students arriving over time.
 
@@ -428,7 +430,11 @@ def stream_evaluate(X, y, seed, base=60, batch=32, test_frac=0.2, epochs=20, rep
       replay   as online, but each update also revisits a reservoir of past students
       retrain  refit from scratch on everyone seen so far (the costly upper bound)
 
-    cost counts sample-gradient evaluations (epochs x training rows x networks).
+    With select_k, the scratch-forest feature selector is fit on the base
+    students only and its columns are kept for the whole stream; retrain
+    refits the selector along with the network each time. cost counts
+    sample-gradient evaluations of the network (epochs x rows trained on,
+    summed over the ensemble); selector fitting is not counted.
     """
     from sklearn.metrics import f1_score, roc_auc_score
     from sklearn.model_selection import train_test_split
@@ -441,35 +447,47 @@ def stream_evaluate(X, y, seed, base=60, batch=32, test_frac=0.2, epochs=20, rep
     idx_stream = np.random.default_rng(seed).permutation(idx_stream)
     Xs, ys, Xte, yte = X[idx_stream], y[idx_stream], X[idx_test], y[idx_test]
 
-    make = lambda: MLPClassifier(random_state=seed, **mlp_params)
-    static = make().fit(Xs[:base], ys[:base])
-    base_cost = sum(static.epochs_) * base
-    online = make().fit(Xs[:base], ys[:base])
-    with_replay = make().fit(Xs[:base], ys[:base]).remember(Xs[:base], ys[:base], replay)
+    def columns(n):
+        if select_k is None:
+            return np.arange(X.shape[1])
+        return FeatureSelector(select_k, "forest", seed).fit(Xs[:n], ys[:n]).support_
 
-    cost = {"static": base_cost, "online": base_cost, "replay": base_cost, "retrain": base_cost}
+    make = lambda: MLPClassifier(random_state=seed, **mlp_params)
+    cols = columns(base)
+    static = make().fit(Xs[:base, cols], ys[:base])
+    online = make().fit(Xs[:base, cols], ys[:base])
+    with_replay = make().fit(Xs[:base, cols], ys[:base]).remember(Xs[:base, cols], ys[:base], replay)
+    base_cost = sum(static.epochs_) * static.train_rows_
+
+    strategies = ["static", "online", "replay"] + (["retrain"] if include_retrain else [])
+    cost = {name: base_cost for name in strategies}
     rows = []
 
     def score(step, seen, models):
-        for name, m in models.items():
-            p = m.predict_proba(Xte)[:, 1]
+        for name, (m, c) in models.items():
+            p = m.predict_proba(Xte[:, c])[:, 1]
             rows.append(dict(seed=seed, step=step, seen=seen, strategy=name,
                              auc=roc_auc_score(yte, p), f1=f1_score(yte, (p >= 0.5).astype(int), zero_division=0),
                              cost=cost[name]))
 
-    score(0, base, {"static": static, "online": online, "replay": with_replay, "retrain": static})
+    models = {"static": (static, cols), "online": (online, cols), "replay": (with_replay, cols)}
+    if include_retrain:
+        models["retrain"] = (static, cols)
+    score(0, base, models)
     for step, start in enumerate(range(base, len(ys), batch), 1):
-        Xb, yb = Xs[start: start + batch], ys[start: start + batch]
+        Xb, yb = Xs[start: start + batch, cols], ys[start: start + batch]
         seen = start + len(yb)
 
         buffer_rows = len(with_replay._buffer()[1])
         online.partial_fit(Xb, yb, epochs=epochs)
         with_replay.partial_fit(Xb, yb, epochs=epochs, replay=replay)
-        retrain = make().fit(Xs[:seen], ys[:seen])
-
         n_nets = online.n_ensemble
         cost["online"] += epochs * len(yb) * n_nets
         cost["replay"] += epochs * (len(yb) + buffer_rows) * n_nets
-        cost["retrain"] += sum(retrain.epochs_) * seen
-        score(step, seen, {"static": static, "online": online, "replay": with_replay, "retrain": retrain})
+        if include_retrain:
+            retrain_cols = columns(seen)
+            retrain = make().fit(Xs[:seen, retrain_cols], ys[:seen])
+            cost["retrain"] += sum(retrain.epochs_) * retrain.train_rows_
+            models["retrain"] = (retrain, retrain_cols)
+        score(step, seen, models)
     return pd.DataFrame(rows)

@@ -147,3 +147,36 @@ def test_stream_evaluate_shapes(data):
     assert static.auc.nunique() == 1, "the static model must never change"
     final = r[r.step == steps].set_index("strategy").cost
     assert final["online"] < final["replay"] < final["retrain"]
+
+
+def test_stream_selection_never_sees_test_students(data, monkeypatch):
+    from student_project import phase2
+    X, y = data
+    fitted_rows = []
+    original_fit = phase2.FeatureSelector.fit
+
+    def spy(self, Xf, yf):
+        fitted_rows.append(np.asarray(Xf).copy())
+        return original_fit(self, Xf, yf)
+
+    monkeypatch.setattr(phase2.FeatureSelector, "fit", spy)
+    r = phase2.stream_evaluate(X, y, seed=3, base=60, batch=128, epochs=1, replay=16, select_k=8,
+                               mlp_params=dict(n_ensemble=1, max_epochs=5))
+    assert len(fitted_rows[0]) == 60, "the online models' selector must use the base students only"
+    test_size = int(round(0.2 * len(y)))
+    assert max(len(rows) for rows in fitted_rows) <= len(y) - test_size
+    stream_rows = {tuple(row) for rows in fitted_rows for row in rows}
+    from sklearn.model_selection import train_test_split
+    _, idx_test = train_test_split(np.arange(len(y)), test_size=0.2, random_state=3, stratify=y)
+    test_rows = {tuple(row) for row in X[idx_test]}
+    stream_only = test_rows - {tuple(row) for i, row in enumerate(X) if i not in set(idx_test)}
+    assert not (stream_rows & stream_only), "a selector was fit on held-out test students"
+    assert set(r.strategy) == {"static", "online", "replay", "retrain"}
+
+
+def test_cost_counts_rows_actually_trained_on(data):
+    X, y = data
+    m = MLPClassifier(n_ensemble=1, max_epochs=3, random_state=0).fit(X[:100], y[:100])
+    # 20% of each class is held back for early stopping
+    n_val = sum(max(1, int(round(0.2 * (y[:100] == c).sum()))) for c in (0, 1))
+    assert m.train_rows_ == 100 - n_val
